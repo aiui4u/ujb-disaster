@@ -3,6 +3,7 @@ name: 재난자료 자동 수집
 on:
   schedule:
     - cron: "17 * * * *"
+    - cron: "47 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -32,6 +33,7 @@ jobs:
 
       - name: 재난자료 수집
         env:
+          COLLECT_MODE: ${{ github.event.schedule == '47 * * * *' && 'weather' || 'all' }}
           KMA_API_KEY: ${{ secrets.KMA_API_KEY }}
           AIRKOREA_API_KEY: ${{ secrets.AIRKOREA_API_KEY }}
           SAFETYDATA_MESSAGES_KEY: ${{ secrets.SAFETYDATA_MESSAGES_KEY }}
