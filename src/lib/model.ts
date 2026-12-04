@@ -14,7 +14,7 @@ export type Feed={id:string;name:string;state:string;savedAt:string|null;error:s
 export type Warning={kind:string;level:string;areas:string[];timing:string};
 export type WarningSnapshot={verified:boolean;collectedAt:string;issuedAt:string;effectiveAt:string;error?:string;cities:{name:string;active:Warning[];preliminary:Warning[]}[];rawCurrent:string;rawPreliminary:string};
 export type Weather=import('./weather-data').WeatherData;
-export type Situation={at:string;feeds:Feed[];warnings:WarningSnapshot|null;weather:Weather|null;sharedError:string|null};
+export type Situation={at:string;generatedAt?:string;feeds:Feed[];warnings:WarningSnapshot|null;weather:Weather|null;sharedError:string|null};
 export const kstDay=(at:Date|number=Date.now())=>new Date(Number(at)+9*3600000).toISOString().slice(0,10);
 export function dateValue(v:unknown){const s=String(v??'').trim();if(!s)return null;let t=s;if(/^\d{14}$/.test(s))t=`${s.slice(0,4)}-${s.slice(4,6)}-${s.slice(6,8)}T${s.slice(8,10)}:${s.slice(10,12)}:${s.slice(12)}+09:00`;else if(/^\d{4}[-/.]\d{2}[-/.]\d{2}[ T]\d{2}:\d{2}/.test(s))t=s.replace(/[/.]/g,'-').replace(' ','T')+(/[zZ]$|[+-]\d\d:\d\d$/.test(s)?'':'+09:00');return Number.isFinite(Date.parse(t))?new Date(t).toISOString():null;}
 export function field(row:Record<string,unknown>,...keys:string[]){for(const key of keys){const value=row[key];if(value!==null&&value!==undefined&&String(value).trim())return String(value);}return '';}

@@ -1,4 +1,5 @@
 import {CITIES,field,fresh,kstDay,targetCities,type Situation,type Feed} from './model';
+import {savedWarnings} from './saved-warnings';
 import {feedTimestamp,feedRegion} from './feed-health';
 import {WATER_STATIONS} from './water-stations';
 export type HazardId='water'|'fire'|'landslide'|'typhoon';
@@ -50,9 +51,10 @@ export function buildHazards(data:Situation|null,scope:HazardScope,now=Date.now(
  }
  const newestByCity=new Map<string,HazardRecord>();for(const r of latest(allLandslide)){const key=`${r.kind}:${r.city}`;if(!newestByCity.has(key))newestByCity.set(key,r);}
  const lRecords=latest([...newestByCity.values()]),lCurrent=lRecords.filter(r=>!r.historical);
- const w=data?.warnings,wValid=!!w?.verified&&fresh(w.collectedAt,90,now)&&!w.error;
+ const {snapshot:w,delayed:warningDelayed}=savedWarnings(data?.warnings,now);
+ const wValid=!!w;
  const tRecords:HazardRecord[]=[];
- if(wValid)for(const city of w!.cities.filter(c=>match(c.name)))for(const [kind,entries] of [['발효',city.active],['예비',city.preliminary]] as const)for(const entry of entries.filter(e=>e.kind==='태풍'))tRecords.push({id:`${city.name}:${kind}:${entry.level}`,city:city.name,title:city.name,text:`태풍 ${entry.level||'예비특보'} · ${entry.areas.join(', ')}${entry.timing?` · ${entry.timing}`:''}`,at:entry.timing&&Number.isFinite(Date.parse(entry.timing))?entry.timing:w!.effectiveAt||w!.collectedAt,kind});
+ if(wValid)for(const city of w!.cities.filter(c=>match(c.name)))for(const [kind,entries] of [['발효',city.active],['예비',city.preliminary]] as const)for(const entry of entries.filter(e=>e.kind==='태풍'))tRecords.push({id:`${city.name}:${kind}:${entry.level}`,city:city.name,title:city.name,text:`태풍 ${entry.level||'예비특보'} · ${entry.areas.join(', ')}${entry.timing?` · ${entry.timing}`:''}`,at:entry.timing&&Number.isFinite(Date.parse(entry.timing))?entry.timing:w!.effectiveAt||w!.collectedAt,historical:warningDelayed,kind});
  const tCities=new Set(tRecords.map(r=>r.city));
  const latestLocalWater=wCurrent[0]??wOld[0];
  const waterSummary:HazardSummary=scope==='local'?{
@@ -62,5 +64,5 @@ export function buildHazards(data:Situation|null,scope:HazardScope,now=Date.now(
  }:{id:'water',title:titles.water,value:wCurrent.length?`${wCurrent.length}개 관측소`:wOld.length?'최근 관측 기록':'관측값 없음',detail:`${new Set(wCurrent.map(r=>r.city)).size}개 시군 관측`,note:wCurrent.length?('관측소 기준 수위 · cm'):wOld[0]?.text??`${area} 수위 관측값 미확보`,at:wCurrent[0]?.at??wOld[0]?.at??null,records:[...wCurrent,...wOld],empty:`${area}의 확인된 수위 관측값이 없습니다.`,coverage:`경기도 31개 시군 대상 · 소재지가 확인된 관측소 ${WATER_STATIONS.length}곳 기준`};
  return [waterSummary,{id:'fire',title:titles.fire,value:fComplete||fRecords.length?`오늘 ${fRecords.length}건`:'오늘 기록 없음',detail:`${area} 발생정보`,note:fRecords[0]?.title??(fComplete?'오늘 조회된 발생정보 0건':'오늘 발생정보 집계 미확정'),at:fire?.savedAt??null,records:fRecords,empty:fComplete?`오늘 조회된 ${area} 산불 발생정보는 0건입니다.`:`오늘 ${area} 산불 발생정보 집계가 확정되지 않았습니다.`},
  {id:'landslide',title:titles.landslide,value:lCurrent.length?`${new Set(lCurrent.map(r=>r.city)).size}개 지역 기록`:'오늘 기준 기록 없음',detail:`${area} 발령·공식 예측`,note:lCurrent[0]?.text??'오늘 공식 발령·예측 기록 없음',at:lCurrent[0]?.at??[prediction?.savedAt,landslide?.savedAt].filter((v):v is string=>!!v).sort().at(-1)??null,records:lRecords,empty:`오늘 조회된 ${area} 산사태 발령·예측 기록이 없습니다.`},
- {id:'typhoon',title:titles.typhoon,value:wValid?(tRecords.length?scope==='local'?tRecords.map(r=>r.kind==='예비'?'예비특보':r.text.split(' · ')[0].replace('태풍 ','')).join(' · '):`${tCities.size}개 시군`:'특보 없음'):'특보 미확인',detail:`${area} 태풍특보`,note:tRecords.length?tRecords.map(r=>r.city).filter((v,i,a)=>a.indexOf(v)===i).join(' · '):wValid?'발효·예비 태풍특보 없음':'최근 공식 특보 기준시각 미확정',at:w?.collectedAt??null,records:tRecords,empty:wValid?`${area}에 발효·예비 태풍특보가 없습니다.`:`${area} 태풍특보 현황이 확정되지 않았습니다.`}];
+ {id:'typhoon',title:titles.typhoon,value:wValid?(tRecords.length?scope==='local'?tRecords.map(r=>r.kind==='예비'?'예비특보':r.text.split(' · ')[0].replace('태풍 ','')).join(' · '):`${tCities.size}개 시군`:'특보 없음'):'저장자료 없음',detail:`${area} 태풍특보`,note:warningDelayed?'갱신 지연 · 마지막 확인 기준':tRecords.length?tRecords.map(r=>r.city).filter((v,i,a)=>a.indexOf(v)===i).join(' · '):wValid?'발효·예비 태풍특보 없음':'최근 공식 특보 기준시각 미확정',at:w?.collectedAt??null,records:tRecords,empty:warningDelayed?'마지막 확인 기준 발효·예비 태풍특보가 없습니다.':wValid?`${area}에 발효·예비 태풍특보가 없습니다.`:`${area} 태풍특보 현황이 확정되지 않았습니다.`}];
 }

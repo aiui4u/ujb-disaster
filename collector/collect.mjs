@@ -748,7 +748,7 @@ async function readWarnings() {
 }
 async function collectWarnings() {
 	const started = Date.now();
-	if (!(await db().prepare("INSERT INTO collection_state (id,next_due,lease_until,last_started,last_finished,last_error) VALUES ('warnings',0,?,?,NULL,NULL) ON CONFLICT(id) DO UPDATE SET lease_until=excluded.lease_until,last_started=excluded.last_started WHERE collection_state.lease_until<=? AND (collection_state.next_due<=? OR collection_state.last_started<=?)").bind(started + 6e4, started, started, started, started - 18e5).run()).meta.changes) return;
+	if (!(await db().prepare("INSERT INTO collection_state (id,next_due,lease_until,last_started,last_finished,last_error) VALUES ('warnings',0,?,?,NULL,NULL) ON CONFLICT(id) DO UPDATE SET lease_until=excluded.lease_until,last_started=excluded.last_started WHERE collection_state.lease_until<=? AND collection_state.next_due<=?").bind(started + 6e4, started, started, started).run()).meta.changes) return;
 	let error = null;
 	const previous = await readWarnings();
 	let data = emptyWarnings();
@@ -777,11 +777,9 @@ async function collectWarnings() {
 		if (!items.length) throw new Error("제공기관의 최근 특보 현황 자료 없음");
 		data = parseWarningStatus(items[0], /* @__PURE__ */ new Date());
 		if (!data.verified) throw new Error(data.parseNotes.join(" · "));
-		if (previous?.issuedAt && data.issuedAt && data.issuedAt < previous.issuedAt) data = {
-			...previous,
-			collectedAt: (/* @__PURE__ */ new Date()).toISOString(),
-			error: null
-		};
+		if (previous?.issuedAt && data.issuedAt && data.issuedAt < previous.issuedAt) {
+			throw new Error("기존 자료보다 이전 특보");
+		}
 	} catch {
 		error = "기상특보 수집 지연 · 마지막 저장 현황 표시";
 		data = previous ? {
@@ -1258,6 +1256,13 @@ async function weather(kind, now, raw, grid) {
 		}
 	};
 }
+async function weatherObservation(grid) {
+	const now = new Date();
+	const current = await weather("getUltraSrtNcst", now, env.KMA_API_KEY ?? "", grid);
+	const values = Object.fromEntries(current.items.map(row => [row.category, String(row.obsrValue)]));
+	if (!current.source.ok || number(values.T1H) === null || !Number.isFinite(Date.parse(current.source.base))) return null;
+	return { values, observedAt: current.source.base, source: current.source };
+}
 async function collectWeather(grid) {
 	const now = /* @__PURE__ */ new Date();
 	const bindings = env;
@@ -1453,19 +1458,29 @@ try {
 			redirect: "error"
 		});
 	};
-	await collectAll();
+	const grid = { id: "city", name: "의정부시청", nx: 61, ny: 130 };
+	const weatherOnly = process.env.COLLECT_MODE === "weather" && !!previous?._state && !!previous?.weather?.sources;
+	if (!weatherOnly) await collectAll();
 	await collectWarnings().catch(() => console.warn("기상특보 수집 지연 · 기존 자료 유지"));
 	let weather = previous?.weather ?? null;
 	const now = Date.now();
-	if ((await DB.prepare("INSERT INTO collection_state(id,next_due,lease_until,last_started) VALUES('weather',0,?,?) ON CONFLICT(id) DO UPDATE SET lease_until=excluded.lease_until,last_started=excluded.last_started WHERE collection_state.lease_until<=? AND collection_state.next_due<=?").bind(now + 9e4, now, now, now).run()).meta.changes) {
+	let currentSavedAt = 0;
+	if (weatherOnly) {
+		const current = await weatherObservation(grid).catch(() => null);
+		if (current && Date.parse(current.observedAt) > (Date.parse(weather.observedAt) || 0)) {
+			weather = { ...weather, current: current.values, observedAt: current.observedAt,
+				sources: { ...weather.sources, current: current.source } };
+			currentSavedAt = Date.now();
+		}
+	} else if ((await DB.prepare("INSERT INTO collection_state(id,next_due,lease_until,last_started) VALUES('weather',0,?,?) ON CONFLICT(id) DO UPDATE SET lease_until=excluded.lease_until,last_started=excluded.last_started WHERE collection_state.lease_until<=? AND collection_state.next_due<=?").bind(now + 9e4, now, now, now).run()).meta.changes) {
 		let error = null;
 		try {
-			const fresh = await collectWeather({
-				id: "city",
-				name: "의정부시청",
-				nx: 61,
-				ny: 130
-			});
+			const fresh = await collectWeather(grid);
+			if (weather?.observedAt && Date.parse(fresh.observedAt) < Date.parse(weather.observedAt)) {
+				fresh.current = weather.current;
+				fresh.observedAt = weather.observedAt;
+				fresh.sources.current = weather.sources.current;
+			}
 			const fields = {
 				current: ["current", "observedAt"],
 				ultra: [],
@@ -1501,12 +1516,12 @@ try {
 	}
 	const warnings = await readWarnings();
 	if (weather && warnings) weather.warnings = warnings;
-	const situation = await loadSituation();
+	const situation = weatherOnly ? { feeds: previous.feeds } : await loadSituation();
 	situation.warnings = warnings ?? previous?.warnings ?? null;
 	situation.weather = weather;
 	situation.sharedError = null;
 	const state = dump();
-	const newest = Math.max(0, ...situation.feeds.map((f) => Date.parse(f.savedAt ?? "") || 0), Date.parse(warnings?.collectedAt ?? "") || 0, Date.parse(weather?.storage?.savedAt ?? "") || 0);
+	const newest = Math.max(Date.parse(previous?.at ?? "") || 0, currentSavedAt, ...situation.feeds.map((f) => Date.parse(f.savedAt ?? "") || 0), Date.parse(warnings?.collectedAt ?? "") || 0, Date.parse(weather?.storage?.savedAt ?? "") || 0);
 	situation.at = new Date(newest).toISOString();
 	const result = {
 		...situation,
