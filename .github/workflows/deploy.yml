@@ -30,13 +30,21 @@ jobs:
           test -f web/index.html
           test -f web/data.json
 
+      - name: Node.js 준비
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: 화면용 JSON 준비
+        run: node collector/prepare-pages.mjs pages-output
+
       - name: Pages 설정
         uses: actions/configure-pages@v5
 
       - name: 화면 파일 업로드
         uses: actions/upload-pages-artifact@v3
         with:
-          path: web
+          path: pages-output
 
       - name: 사이트 게시
         id: deployment
