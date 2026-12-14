@@ -1,4 +1,4 @@
 {
-  "requestedAt": "2026-12-14T06:42:10.818Z",
-  "reason": "verify-disaster-feed-retry-after-deployment"
+  "requestedAt": "2026-12-14T09:55:33.376Z",
+  "reason": "scheduled-check-stale"
 }
