@@ -61,11 +61,13 @@ export function buildHazards(data:Situation|null,scope:HazardScope,now=Date.now(
  if(wValid)for(const city of w!.cities.filter(c=>match(c.name)))for(const [kind,entries] of [['발효',city.active],['예비',city.preliminary]] as const)for(const entry of entries.filter(e=>e.kind==='태풍'))tRecords.push({id:`${city.name}:${kind}:${entry.level}`,city:city.name,title:city.name,text:`태풍 ${entry.level||'예비특보'} · ${entry.areas.join(', ')}${entry.timing?` · ${entry.timing}`:''}`,at:entry.timing&&Number.isFinite(Date.parse(entry.timing))?entry.timing:w!.effectiveAt||w!.collectedAt,historical:warningDelayed,kind});
  const tCities=new Set(tRecords.map(r=>r.city));
  const latestLocalWater=wCurrent[0]??wOld[0];
+ const waterDelayed=!!water?.error||(!wCurrent.length&&!!wOld.length);
+ const waterEmpty=waterDelayed?'수신 지연 · 최신 관측값을 확인할 수 없습니다.':`${area}의 확인된 수위 관측값이 없습니다.`;
  const waterSummary:HazardSummary=scope==='local'?{
   id:'water',title:titles.water,value:latestLocalWater?`${latestLocalWater.measurement!.value}cm`:'관측값 없음',
-  detail:'신곡교 관측소',note:[feed('water')?.error?'수신 지연':'',latestLocalWater?.historical?'마지막 관측값':latestLocalWater?'관측소 기준 수위 · cm':'수위 관측값 미확보',feed('water')?.savedAt?`수집 ${hazardTime(feed('water')!.savedAt!)}`:''].filter(Boolean).join(' · '),
-  at:latestLocalWater?.at??null,records:[...wCurrent,...wOld],empty:'신곡교의 확인된 수위 관측값이 없습니다.'
- }:{id:'water',title:titles.water,value:wCurrent.length?`${wCurrent.length}개 관측소`:wOld.length?'최근 관측 기록':'관측값 없음',detail:`${new Set(wCurrent.map(r=>r.city)).size}개 시군 관측`,note:wCurrent.length?('관측소 기준 수위 · cm'):wOld[0]?.text??`${area} 수위 관측값 미확보`,at:wCurrent[0]?.at??wOld[0]?.at??null,records:[...wCurrent,...wOld],empty:`${area}의 확인된 수위 관측값이 없습니다.`,coverage:`경기도 31개 시군 대상 · 소재지가 확인된 관측소 ${WATER_STATIONS.length}곳 기준`};
+  detail:'신곡교 관측소',note:[waterDelayed?'수신 지연':'',latestLocalWater?.historical?'마지막 관측값':latestLocalWater?'관측소 기준 수위 · cm':'수위 관측값 미확보',water?.savedAt?`수집 ${hazardTime(water.savedAt)}`:''].filter(Boolean).join(' · '),
+  at:latestLocalWater?.at??null,records:[...wCurrent,...wOld],empty:waterDelayed?waterEmpty:'신곡교의 확인된 수위 관측값이 없습니다.'
+ }:{id:'water',title:titles.water,value:waterDelayed?'수신 지연':wCurrent.length?`${wCurrent.length}개 관측소`:'관측값 없음',detail:waterDelayed?'경기도 관측소':`${new Set(wCurrent.map(r=>r.city)).size}개 시군 관측`,note:wCurrent.length?('관측소 기준 수위 · cm'):wOld[0]?.text??`${area} 수위 관측값 미확보`,at:wCurrent[0]?.at??wOld[0]?.at??null,records:[...wCurrent,...wOld],empty:waterEmpty,coverage:`경기도 31개 시군 대상 · 소재지가 확인된 관측소 ${WATER_STATIONS.length}곳 기준`};
  const fireEmpty=fireStatus==='수신 완료'?`오늘 조회된 ${area} 산불 발생정보는 0건입니다.`:`${fireStatus} · 현재 산불 발생 건수를 확인할 수 없습니다.`;
  const landslideEmpty=landslideStatus==='수신 완료'?`오늘 조회된 ${area} 산사태 발령·예측 기록이 없습니다.`:`${landslideStatus} · 현재 산사태 발령·예측 현황을 확인할 수 없습니다.`;
  return [waterSummary,{
