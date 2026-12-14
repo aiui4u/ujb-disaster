@@ -1,0 +1,146 @@
+name: 재난자료 갱신 점검 및 복구
+
+on:
+  schedule:
+    - cron: '40 * * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['collector/recovery-request.json']
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: disaster-freshness-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PUBLIC_DATA_URL: https://aiui4u.github.io/ujb-disaster/data.json
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: 수집 및 화면 갱신 확인
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          import { execFileSync } from 'node:child_process';
+          import { setTimeout as delay } from 'node:timers/promises';
+
+          const repository = process.env.GITHUB_REPOSITORY;
+          const publicUrl = process.env.PUBLIC_DATA_URL;
+          const runStates = ['queued', 'in_progress', 'waiting', 'pending', 'requested'];
+          const minute = 60_000;
+          const feedIds = ['messages', 'water', 'rain', 'fire', 'landslide', 'prediction', 'pop', 'rain6'];
+
+          function gh(args) {
+            return execFileSync('gh', args, { encoding: 'utf8', timeout: 30_000, maxBuffer: 64 * 1024 * 1024 });
+          }
+
+          function readRepository() {
+            return JSON.parse(gh(['api', `repos/${repository}/contents/web/data.json?ref=main`,
+              '-H', 'Accept: application/vnd.github.raw+json']));
+          }
+
+          function generatedAt(data) {
+            const stamp = Date.parse(data?.generatedAt);
+            if (!Number.isFinite(stamp) || stamp > Date.now() + 5 * minute || !Array.isArray(data.feeds)) {
+              throw new Error('수집본의 갱신 시각 또는 자료 형식을 확인할 수 없습니다.');
+            }
+            return stamp;
+          }
+
+          function staleItems(data, now = Date.now()) {
+            const stale = [];
+            function check(name, value, limitMinutes, nextDue = 0) {
+              const stamp = Date.parse(value);
+              const withinLimit = Number.isFinite(stamp) && stamp <= now + 5 * minute && now - stamp <= limitMinutes * minute;
+              const withinQuotaWindow = Number.isFinite(stamp) && stamp <= now &&
+                nextDue > now && now - stamp <= 180 * minute;
+              if (!(withinLimit || withinQuotaWindow)) stale.push(name);
+            }
+            check('수집본', data.generatedAt, 90);
+            check('기상특보 확인', data.warnings?.collectedAt, 90);
+            check('의정부 기상 실황', data.weather?.observedAt, 120);
+            for (const id of feedIds) {
+              const feed = data.feeds.find(item => item.id === id);
+              check(feed?.name ?? id, feed?.savedAt, 90, id === 'water' ? feed?.nextDue : 0);
+            }
+            return stale;
+          }
+
+          async function publishedAt() {
+            try {
+              const url = new URL(publicUrl);
+              url.searchParams.set('check', String(Date.now()));
+              const response = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(15_000) });
+              if (!response.ok) throw new Error(`HTTP ${response.status}`);
+              return generatedAt(await response.json());
+            } catch {
+              console.log('공개 data.json을 아직 확인할 수 없습니다.');
+              return 0;
+            }
+          }
+
+          function workflowActive(workflow) {
+            const runs = JSON.parse(gh(['run', 'list', '--repo', repository, '--workflow', workflow,
+              '--branch', 'main', '--limit', '8', '--json', 'status']));
+            return runs.some(run => runStates.includes(run.status));
+          }
+
+          async function main() {
+            let data = readRepository();
+            let published = await publishedAt();
+            if (!staleItems(data).length && published >= generatedAt(data)) {
+              console.log(`정상: ${data.generatedAt} 수집본이 공개 화면에 반영되었습니다.`);
+              return;
+            }
+
+            // 예정된 수집 및 게시가 처리 중이면 완료 후 다시 판정합니다.
+            for (let attempt = 0; attempt < 8; attempt++) {
+              if (!(workflowActive('collect.yml') || workflowActive('deploy.yml'))) break;
+              if (attempt === 7) throw new Error('기존 수집 또는 게시 작업이 진행 중입니다. 실행 기록을 확인하세요.');
+              await delay(15_000);
+            }
+            data = readRepository();
+            published = await publishedAt();
+            const stale = staleItems(data);
+            if (!stale.length && published >= generatedAt(data)) {
+              console.log('기존 작업이 완료되어 공개 화면 반영을 확인했습니다.');
+              return;
+            }
+
+            const collect = stale.length > 0;
+            const workflow = collect ? 'collect.yml' : 'deploy.yml';
+            const previous = generatedAt(data);
+            console.log(collect ? `재수집 요청: ${stale.join(', ')}` : '수집본은 최신입니다. 사이트 게시를 다시 요청합니다.');
+            gh(['workflow', 'run', workflow, '--repo', repository, '--ref', 'main']);
+
+            for (let attempt = 0; attempt < 26; attempt++) {
+              await delay(15_000);
+              const current = readRepository();
+              const stamp = generatedAt(current);
+              if (collect && stamp <= previous) continue;
+              if (await publishedAt() < stamp) continue;
+              const remaining = staleItems(current);
+              if (remaining.length) throw new Error(`재게시 확인. 원본 갱신 지연 항목: ${remaining.join(', ')}`);
+              console.log(`복구 확인: ${current.generatedAt} 수집본이 공개 화면에 반영되었습니다.`);
+              return;
+            }
+            throw new Error('복구를 요청했으나 제한 시간 안에 공개 화면 반영을 확인하지 못했습니다.');
+          }
+
+          try {
+            await main();
+          } catch (error) {
+            console.error(error.message);
+            process.exitCode = 1;
+          }
+          JS
