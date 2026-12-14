@@ -10,7 +10,7 @@ export const FEEDS=[
  {id:'rain6',name:'6시간 강수량 예보',path:'DSSP-IF-00031',key:'SAFETYDATA_RAIN6_KEY'},
 ] as const;
 export type Message={id:string;at:string;area:string;text:string;kind:string;level:string;cities:string[]};
-export type Feed={id:string;name:string;state:string;savedAt:string|null;error:string|null;rows:Record<string,unknown>[];messages?:Message[];complete?:boolean;total?:number;calls?:number;nextDue?:number;fields?:string[];receivedCount?:number};
+export type Feed={id:string;name:string;state:string;savedAt:string|null;error:string|null;rows:Record<string,unknown>[];messages?:Message[];complete?:boolean;total?:number;calls?:number;nextDue?:number;lastAttemptAt?:string|null;fields?:string[];receivedCount?:number};
 export type Warning={kind:string;level:string;areas:string[];timing:string};
 export type WarningSnapshot={verified:boolean;collectedAt:string;issuedAt:string;effectiveAt:string;error?:string;cities:{name:string;active:Warning[];preliminary:Warning[]}[];rawCurrent:string;rawPreliminary:string};
 export type Weather=import('./weather-data').WeatherData;

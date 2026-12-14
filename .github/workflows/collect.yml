@@ -33,6 +33,7 @@ jobs:
 
       - name: 재난자료 수집
         env:
+          # 기상 예약도 재시도 예정시각이 지난 실패 항목을 처리합니다.
           COLLECT_MODE: ${{ github.event.schedule == '47 * * * *' && 'weather' || 'all' }}
           KMA_API_KEY: ${{ secrets.KMA_API_KEY }}
           AIRKOREA_API_KEY: ${{ secrets.AIRKOREA_API_KEY }}

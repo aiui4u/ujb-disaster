@@ -9,6 +9,12 @@ export function feedTimestamp(id:string,row:Record<string,unknown>){
  if(parts)return dateValue(`${parts[1]}-${parts[2]}-${parts[3]}T${parts[4]}:${parts[5]}:${parts[6]??'00'}+09:00`);
  return dateValue(raw);
 }
+export function dailyFeedStatus(feed:Feed|undefined,now=Date.now()){
+ if(feed?.error)return '수신 지연';
+ if(!feed?.savedAt)return '수신 대기';
+ if(!fresh(feed.savedAt,90,now)||kstDay(Date.parse(feed.savedAt))!==kstDay(now))return '수신 지연';
+ return feed.complete?'수신 완료':'수집 범위 확인 중';
+}
 export function feedHealth(feed:Feed|undefined,now=Date.now()){
  if(!feed)return {latestAt:null,currentRows:[],state:'연결 확인 중'};
  const dated=(feed.rows??[]).map(row=>({row,at:feedTimestamp(feed.id,row)})).filter(x=>x.at&&Date.parse(x.at)<=now+300000).sort((a,b)=>b.at!.localeCompare(a.at!));

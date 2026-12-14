@@ -1,9 +1,9 @@
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 //#region src/env.ts
 var sqlite = new DatabaseSync(":memory:");
-sqlite.exec(`CREATE TABLE feeds(id TEXT PRIMARY KEY,payload TEXT,saved_at INTEGER,next_due INTEGER NOT NULL DEFAULT 0,lease_until INTEGER NOT NULL DEFAULT 0,error TEXT,scope TEXT NOT NULL DEFAULT '');
+sqlite.exec(`CREATE TABLE feeds(id TEXT PRIMARY KEY,payload TEXT,saved_at INTEGER,next_due INTEGER NOT NULL DEFAULT 0,lease_until INTEGER NOT NULL DEFAULT 0,error TEXT,scope TEXT NOT NULL DEFAULT '',last_attempt_at INTEGER);
 CREATE TABLE api_usage(id TEXT PRIMARY KEY,calls INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE collection_state(id TEXT PRIMARY KEY,next_due INTEGER NOT NULL DEFAULT 0,lease_until INTEGER NOT NULL DEFAULT 0,last_started INTEGER,last_finished INTEGER,last_error TEXT);
 CREATE TABLE warning_snapshot(id TEXT PRIMARY KEY,payload TEXT,saved_at INTEGER);
@@ -397,11 +397,11 @@ var db$1 = () => {
 	return env.DB;
 };
 async function read(id) {
-	return db$1().prepare("SELECT id,payload,saved_at,next_due,error FROM feeds WHERE id=?").bind(id).first();
+	return db$1().prepare("SELECT id,payload,saved_at,next_due,error,last_attempt_at FROM feeds WHERE id=?").bind(id).first();
 }
 async function lease(id, interval, scope = "v1") {
 	const now = Date.now();
-	return (await db$1().prepare("INSERT INTO feeds(id,next_due,lease_until,scope) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET lease_until=excluded.lease_until,next_due=excluded.next_due,scope=excluded.scope WHERE feeds.lease_until<=? AND (feeds.next_due<=? OR feeds.scope<>excluded.scope OR (feeds.payload IS NULL AND feeds.error IS NULL))").bind(id, now + interval, now + 9e4, scope, now, now).run()).meta.changes ? now : null;
+	return (await db$1().prepare("INSERT INTO feeds(id,next_due,lease_until,scope,last_attempt_at) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET lease_until=excluded.lease_until,next_due=excluded.next_due,scope=excluded.scope,last_attempt_at=excluded.last_attempt_at WHERE feeds.lease_until<=? AND (feeds.next_due<=? OR feeds.scope<>excluded.scope OR (feeds.payload IS NULL AND feeds.error IS NULL))").bind(id, now + interval, now + 9e4, scope, now, now, now).run()).meta.changes ? now : null;
 }
 async function quota(id) {
 	const key = `${id}:${kstDay()}`;
@@ -414,6 +414,18 @@ async function finish(id, payload, error) {
 		const retry = Math.min(6 * 36e5, Math.max(36e5, (old?.next_due ?? Date.now()) - Date.now()) * (old?.error ? 2 : 1));
 		await db$1().prepare("UPDATE feeds SET error=?,lease_until=0,next_due=? WHERE id=?").bind(error, Date.now() + retry, id).run();
 	}
+}
+function feedError(error) {
+	if (error?.name === "TimeoutError") return "제공기관 응답 시간 초과";
+	if (error?.message === "fetch failed") {
+		const code = error.cause?.code;
+		if (typeof code === "string" && /^[A-Z][A-Z0-9_]{1,63}$/.test(code)) return `제공기관 연결 실패 (${code})`;
+		return error.cause?.message === "unexpected redirect"
+			? "제공기관 리디렉션 거부" : "제공기관 연결 실패 (원인 코드 미제공)";
+	}
+	const message = error?.message ?? "";
+	if (/^(?:수위 )?제공기관 응답 지연 \(HTTP \d{3}\)$|^제공기관 연결 지연 \(HTTP \d{3}\)$|^오늘 호출한도 도달|^제공기관 응답 형식 확인 필요|^오늘 날짜 조회조건 확인 필요|^재난문자 필드 형식 확인 필요|^수위 관측소 조회 범위 확인 중|^테스트 제공기관 연결 실패/.test(message)) return message;
+	return "제공기관 응답 또는 처리 오류";
 }
 async function collectWater(key, started) {
 	const config = FEEDS.find((f) => f.id === "water");
@@ -459,7 +471,7 @@ async function collectWater(key, started) {
 		const interval = Math.max(60, requests * 15) * 6e4;
 		await db$1().prepare("UPDATE feeds SET next_due=? WHERE id=?").bind(started + interval, "water").run();
 	} catch (e) {
-		await finish("water", void 0, e instanceof Error && e.name === "TimeoutError" ? "수위 제공기관 응답 지연" : e instanceof Error ? e.message : "수위 관측자료 미확보");
+		await finish("water", void 0, feedError(e));
 	}
 }
 async function collectFeed(config) {
@@ -525,18 +537,18 @@ async function collectFeed(config) {
 		}, null);
 		await db$1().prepare("UPDATE feeds SET next_due=? WHERE id=?").bind(started + Math.max(60, pages * 20) * 6e4, config.id).run();
 	} catch (e) {
-		await finish(config.id, void 0, e instanceof Error && e.name === "TimeoutError" ? "제공기관 응답 지연" : e instanceof Error ? e.message : "수집 지연 · 저장자료 유지");
+		await finish(config.id, void 0, feedError(e));
 	}
 }
 async function refreshShared() {}
-async function collectAll() {
-	const jobs = [refreshShared, ...FEEDS.map((config) => () => collectFeed(config))];
+async function collectAll(configs = FEEDS) {
+	const jobs = [refreshShared, ...configs.map((config) => () => collectFeed(config))];
 	await Promise.allSettled(Array.from({ length: 3 }, async () => {
 		for (let job; job = jobs.shift();) await job().catch(() => {});
 	}));
 }
 async function loadSituation() {
-	const [rows, calls] = await Promise.all([db$1().prepare("SELECT id,payload,saved_at,next_due,error FROM feeds").all(), db$1().prepare("SELECT id,calls FROM api_usage WHERE id LIKE ?").bind(`%:${kstDay()}`).all()]);
+	const [rows, calls] = await Promise.all([db$1().prepare("SELECT id,payload,saved_at,next_due,error,last_attempt_at FROM feeds").all(), db$1().prepare("SELECT id,calls FROM api_usage WHERE id LIKE ?").bind(`%:${kstDay()}`).all()]);
 	const map = new Map(rows.results.map((r) => [r.id, r]));
 	const s = map.get("shared");
 	const stored = s?.payload ? JSON.parse(s.payload) : {};
@@ -557,6 +569,7 @@ async function loadSituation() {
 			fields: p.fields,
 			receivedCount: p.receivedCount,
 			calls: calls.results.find((x) => x.id === `${config.id}:${kstDay()}`)?.calls ?? 0,
+			lastAttemptAt: saved?.last_attempt_at ? new Date(saved.last_attempt_at).toISOString() : null,
 			nextDue: saved?.next_due
 		};
 	});
@@ -1460,7 +1473,14 @@ try {
 	};
 	const grid = { id: "city", name: "의정부시청", nx: 61, ny: 130 };
 	const weatherOnly = process.env.COLLECT_MODE === "weather" && !!previous?._state && !!previous?.weather?.sources;
-	if (!weatherOnly) await collectAll();
+	const runStarted = Date.now();
+	if (weatherOnly) {
+		const due = await DB.prepare("SELECT id FROM feeds WHERE error IS NOT NULL AND next_due<=?").bind(runStarted).all();
+		const dueIds = new Set(due.results.map((row) => row.id));
+		await collectAll(FEEDS.filter((feed) => dueIds.has(feed.id)));
+	} else {
+		await collectAll();
+	}
 	await collectWarnings().catch(() => console.warn("기상특보 수집 지연 · 기존 자료 유지"));
 	let weather = previous?.weather ?? null;
 	const now = Date.now();
@@ -1516,7 +1536,7 @@ try {
 	}
 	const warnings = await readWarnings();
 	if (weather && warnings) weather.warnings = warnings;
-	const situation = weatherOnly ? { feeds: previous.feeds } : await loadSituation();
+	const situation = await loadSituation();
 	situation.warnings = warnings ?? previous?.warnings ?? null;
 	situation.weather = weather;
 	situation.sharedError = null;
@@ -1536,14 +1556,28 @@ try {
 	const missing = FEEDS.filter((f) => !env[f.key]).map((f) => f.id);
 	if (missing.length) console.warn("미설정 항목: " + missing.join(", "));
 	const failures = situation.feeds.filter((f) => f.error).map((f) => f.id);
+	const feedResults = situation.feeds.map((feed) => {
+		const attempted = Date.parse(feed.lastAttemptAt ?? "") >= runStarted;
+		let result = "이번 실행 대상 아님";
+		if (missing.includes(feed.id)) result = "설정 확인 필요";
+		else if (attempted) result = feed.error ? "수집 실패" : "수집 성공";
+		else if (feed.error) result = feed.nextDue > Date.now() ? "재시도 대기" : "재시도 필요";
+		return {
+			id: feed.id, result, savedAt: feed.savedAt, lastAttemptAt: feed.lastAttemptAt,
+			nextDue: feed.nextDue ? new Date(feed.nextDue).toISOString() : null,
+			calls: feed.calls, error: feed.error
+		};
+	});
+	const summary = [
+		"### 재난자료 수집 결과",
+		"| 항목 | 결과 | 마지막 정상 저장 (UTC) | 마지막 시도 (UTC) | 다음 예정 (UTC) | 오류 |",
+		"| --- | --- | --- | --- | --- | --- |",
+		...feedResults.map((feed) => `| ${feed.id} | ${feed.result} | ${feed.savedAt ?? "—"} | ${feed.lastAttemptAt ?? "—"} | ${feed.nextDue ?? "—"} | ${feed.error ?? "—"} |`)
+	].join("\n");
+	if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary + "\n");
 	console.log(JSON.stringify({
 		savedAt: result.generatedAt,
-		feeds: situation.feeds.map((f) => ({
-			id: f.id,
-			savedAt: f.savedAt,
-			calls: f.calls,
-			error: f.error
-		})),
+		feeds: feedResults,
 		weatherSavedAt: weather?.storage?.savedAt ?? null,
 		warningsSavedAt: warnings?.collectedAt ?? null
 	}));

@@ -57,37 +57,74 @@ jobs:
             return stamp;
           }
 
-          function staleItems(data, now = Date.now()) {
-            const stale = [];
-            function check(name, value, limitMinutes, nextDue = 0) {
-              const stamp = Date.parse(value);
-              const withinLimit = Number.isFinite(stamp) && stamp <= now + 5 * minute && now - stamp <= limitMinutes * minute;
-              const withinQuotaWindow = Number.isFinite(stamp) && stamp <= now &&
-                nextDue > now && now - stamp <= 180 * minute;
-              if (!(withinLimit || withinQuotaWindow)) stale.push(name);
+          function waterObservation(feed) {
+            let latest = 0;
+            for (const row of feed?.rows ?? []) {
+              if (String(row.WALE_OBSVTR_CD) !== '1018665') continue;
+              const stamp = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})$/.exec(String(row.YMD_HM));
+              if (stamp) latest = Math.max(latest, Date.parse(`${stamp[1]}-${stamp[2]}-${stamp[3]}T${stamp[4]}:${stamp[5]}:00+09:00`) || 0);
             }
-            check('수집본', data.generatedAt, 90);
-            check('기상특보 확인', data.warnings?.collectedAt, 90);
-            check('의정부 기상 실황', data.weather?.observedAt, 120);
-            for (const id of feedIds) {
-              const feed = data.feeds.find(item => item.id === id);
-              check(feed?.name ?? id, feed?.savedAt, 90, id === 'water' ? feed?.nextDue : 0);
-            }
-            return stale;
+            return latest;
           }
 
-          async function publishedAt() {
+          function status(data, now = Date.now()) {
+            const ready = [];
+            const waiting = [];
+            const fresh = (stamp, limit) => Number.isFinite(stamp) && stamp <= now + 5 * minute && now - stamp <= limit * minute;
+            const check = (id, name, value, limit) => {
+              if (!fresh(Date.parse(value), limit)) ready.push({ id, name });
+            };
+            check('snapshot', '수집본', data.generatedAt, 90);
+            check('warnings', '기상특보 확인', data.warnings?.collectedAt, 90);
+            check('weather', '의정부 기상 실황', data.weather?.observedAt, 120);
+            for (const id of feedIds) {
+              const feed = data.feeds.find(item => item.id === id);
+              const savedAt = Date.parse(feed?.savedAt);
+              const nextDue = Number(feed?.nextDue) || 0;
+              const observation = id === 'water' ? waterObservation(feed) : null;
+              const saveFresh = fresh(savedAt, 90) || (id === 'water' && nextDue > now && fresh(savedAt, 180));
+              const observationLate = id === 'water' && !fresh(observation, 180);
+              if (saveFresh && !feed?.error && !observationLate) continue;
+              const item = { id, name: feed?.name ?? id, nextDue, savedAt, observation, observationLate };
+              (nextDue > now ? waiting : ready).push(item);
+            }
+            return { ready, waiting };
+          }
+
+          function remainingAfterRetry(data, targets, now = Date.now()) {
+            const current = status(data, now);
+            const unresolved = new Set([...current.ready, ...current.waiting].map(item => item.id));
+            return targets.filter(item => {
+              if (unresolved.has(item.id)) return true;
+              if (!feedIds.includes(item.id)) return false;
+              const feed = data.feeds.find(entry => entry.id === item.id);
+              const savedAt = Date.parse(feed?.savedAt);
+              return !Number.isFinite(savedAt) || savedAt <= (item.savedAt || 0) ||
+                (item.observationLate && waterObservation(feed) <= item.observation);
+            });
+          }
+
+          async function publishedData() {
             try {
               const url = new URL(publicUrl);
               url.searchParams.set('check', String(Date.now()));
               const response = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(15_000) });
               if (!response.ok) throw new Error(`HTTP ${response.status}`);
-              return generatedAt(await response.json());
+              const data = await response.json();
+              generatedAt(data);
+              return data;
             } catch {
               console.log('공개 data.json을 아직 확인할 수 없습니다.');
-              return 0;
+              return null;
             }
           }
+
+          const names = (items) => items.map(item => item.name).join(', ');
+          const reportWaiting = (items) => {
+            for (const item of items) {
+              console.log(`재시도 대기: ${item.name} · ${new Date(item.nextDue).toISOString()}`);
+            }
+          };
 
           function workflowActive(workflow) {
             const runs = JSON.parse(gh(['run', 'list', '--repo', repository, '--workflow', workflow,
@@ -96,31 +133,27 @@ jobs:
           }
 
           async function main() {
-            let data = readRepository();
-            let published = await publishedAt();
-            if (!staleItems(data).length && published >= generatedAt(data)) {
-              console.log(`정상: ${data.generatedAt} 수집본이 공개 화면에 반영되었습니다.`);
-              return;
-            }
-
-            // 예정된 수집 및 게시가 처리 중이면 완료 후 다시 판정합니다.
+            // 수집 또는 게시가 이미 실행 중일 때는 완료 후 다시 판단합니다.
             for (let attempt = 0; attempt < 8; attempt++) {
               if (!(workflowActive('collect.yml') || workflowActive('deploy.yml'))) break;
               if (attempt === 7) throw new Error('기존 수집 또는 게시 작업이 진행 중입니다. 실행 기록을 확인하세요.');
               await delay(15_000);
             }
-            data = readRepository();
-            published = await publishedAt();
-            const stale = staleItems(data);
-            if (!stale.length && published >= generatedAt(data)) {
-              console.log('기존 작업이 완료되어 공개 화면 반영을 확인했습니다.');
+
+            const data = readRepository();
+            const published = await publishedData();
+            const { ready, waiting } = status(data);
+            const previous = generatedAt(data);
+            const publicIsCurrent = published && generatedAt(published) >= previous;
+            reportWaiting(waiting);
+            if (!ready.length && publicIsCurrent) {
+              if (!waiting.length) console.log(`정상: ${data.generatedAt} 수집본이 공개 화면에 반영되었습니다.`);
               return;
             }
 
-            const collect = stale.length > 0;
+            const collect = ready.length > 0;
             const workflow = collect ? 'collect.yml' : 'deploy.yml';
-            const previous = generatedAt(data);
-            console.log(collect ? `재수집 요청: ${stale.join(', ')}` : '수집본은 최신입니다. 사이트 게시를 다시 요청합니다.');
+            console.log(collect ? `재수집 요청: ${names(ready)}` : '공개 수집본을 다시 게시합니다.');
             gh(['workflow', 'run', workflow, '--repo', repository, '--ref', 'main']);
 
             for (let attempt = 0; attempt < 26; attempt++) {
@@ -128,10 +161,21 @@ jobs:
               const current = readRepository();
               const stamp = generatedAt(current);
               if (collect && stamp <= previous) continue;
-              if (await publishedAt() < stamp) continue;
-              const remaining = staleItems(current);
-              if (remaining.length) throw new Error(`재게시 확인. 원본 갱신 지연 항목: ${remaining.join(', ')}`);
-              console.log(`복구 확인: ${current.generatedAt} 수집본이 공개 화면에 반영되었습니다.`);
+              const live = await publishedData();
+              if (!live || generatedAt(live) < stamp) continue;
+              const remaining = collect ? remainingAfterRetry(live, ready) : [];
+              if (remaining.length) {
+                reportWaiting(status(live).waiting);
+                throw new Error(`게시 확인 · 원본 갱신 미확인: ${names(remaining)}`);
+              }
+              const after = status(live);
+              reportWaiting(after.waiting);
+              if (after.ready.length) throw new Error(`게시 확인 · 수집 지연: ${names(after.ready)}`);
+              if (after.waiting.length) {
+                console.log(`게시 확인 · 일부 항목 재시도 대기: ${live.generatedAt}`);
+              } else {
+                console.log(`${collect ? '복구 확인' : '게시 확인'}: ${live.generatedAt}`);
+              }
               return;
             }
             throw new Error('복구를 요청했으나 제한 시간 안에 공개 화면 반영을 확인하지 못했습니다.');
