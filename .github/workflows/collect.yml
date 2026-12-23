@@ -33,8 +33,8 @@ jobs:
 
       - name: 재난자료 수집
         env:
-          # 기상 예약도 재시도 예정시각이 지난 실패 항목을 처리합니다.
-          COLLECT_MODE: ${{ github.event.schedule == '47 * * * *' && 'weather' || 'all' }}
+          # 예약 실행이 자주 빠지므로 실행될 때마다 예정시각이 지난 항목을 모두 수집합니다.
+          COLLECT_MODE: all
           KMA_API_KEY: ${{ secrets.KMA_API_KEY }}
           AIRKOREA_API_KEY: ${{ secrets.AIRKOREA_API_KEY }}
           SAFETYDATA_MESSAGES_KEY: ${{ secrets.SAFETYDATA_MESSAGES_KEY }}
@@ -65,3 +65,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run deploy.yml --ref main
+
+  next:
+    name: 다음 수집 예약
+    needs: collect
+    # 수집이 실패해도 다음 수집은 예약합니다.
+    if: ${{ always() && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 대기 작업 시작
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          AFTER: ${{ github.run_number }}
+        run: |
+          for attempt in 1 2 3; do
+            if gh workflow run collect-next.yml --ref main -f after="$AFTER" -f requested="$(date +%s)"; then exit 0; fi
+            sleep 10
+          done
+          echo "::error::다음 수집을 예약하지 못했습니다. GitHub 예약 실행이 다시 이어 줍니다."
+          exit 1
