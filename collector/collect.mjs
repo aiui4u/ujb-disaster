@@ -364,24 +364,36 @@ function compactWaterRows(rows) {
 }
 //#endregion
 //#region src/water-pages.ts
-async function stationPages(codes, totalPages, fetchPage) {
+// hints: 직전 수집에서 확인한 관측소별 위치(전체 행 대비 비율). 그 주변부터 찾아 호출수를 줄입니다.
+async function stationPages(codes, totalPages, fetchPage, hints = {}) {
 	const selected = /* @__PURE__ */ new Set();
 	await Promise.all(codes.map(async (code) => {
-		let lo = 1, hi = totalPages;
+		let lo = 1, hi = totalPages, step = 1;
+		let guess = Number.isFinite(hints[code]) ? Math.floor(hints[code] * totalPages) + 1 : null;
 		while (lo <= hi) {
-			const page = Math.floor((lo + hi) / 2), rows = await fetchPage(page);
+			const near = guess !== null && step <= 4;
+			const page = near ? Math.min(hi, Math.max(lo, guess)) : Math.floor((lo + hi) / 2), rows = await fetchPage(page);
 			if (!rows.length) {
 				hi = page - 1;
 				continue;
 			}
 			const first = field(rows[0], "WALE_OBSVTR_CD"), last = field(rows[rows.length - 1], "WALE_OBSVTR_CD");
 			if (!first || !last || first > last || rows.some((r, i) => i > 0 && field(rows[i - 1], "WALE_OBSVTR_CD") > field(r, "WALE_OBSVTR_CD"))) throw Error("수위 관측소 정렬 확인 필요");
-			if (code < first) hi = page - 1;
-			else if (code > last) lo = page + 1;
-			else {
+			if (code < first) {
+				hi = page - 1;
+				guess = near ? page - step : null;
+				step *= 2;
+			} else if (code > last) {
+				lo = page + 1;
+				guess = near ? page + step : null;
+				step *= 2;
+			} else {
 				if (rows.some((r) => field(r, "WALE_OBSVTR_CD") === code)) selected.add(page);
 				if (last === code && page < totalPages) {
 					if ((await fetchPage(page + 1)).some((r) => field(r, "WALE_OBSVTR_CD") === code)) selected.add(page + 1);
+				}
+				if (first === code && page > 1) {
+					if ((await fetchPage(page - 1)).some((r) => field(r, "WALE_OBSVTR_CD") === code)) selected.add(page - 1);
 				}
 				break;
 			}
@@ -407,11 +419,15 @@ async function quota(id) {
 	const key = `${id}:${kstDay()}`;
 	if (!(await db$1().prepare("INSERT INTO api_usage(id,calls) VALUES(?,1) ON CONFLICT(id) DO UPDATE SET calls=calls+1 WHERE api_usage.calls<100").bind(key).run()).meta.changes) throw Error("오늘 호출한도 도달 · 저장자료 유지");
 }
+// 실패한 항목은 다음 수집에서 다시 시도합니다. 연속 실패와 호출수가 많은 수위는 간격을 늘립니다.
+function retryDelay(id, repeated) {
+	return (repeated ? 30 : 15) * (id === "water" ? 2 : 1) * 6e4;
+}
 async function finish(id, payload, error) {
 	if (payload !== void 0) await db$1().prepare("UPDATE feeds SET payload=?,saved_at=?,error=?,lease_until=0 WHERE id=?").bind(JSON.stringify(payload), Date.now(), error, id).run();
 	else {
 		const old = await read(id);
-		const retry = Math.min(6 * 36e5, Math.max(36e5, (old?.next_due ?? Date.now()) - Date.now()) * (old?.error ? 2 : 1));
+		const retry = retryDelay(id, !!old?.error);
 		await db$1().prepare("UPDATE feeds SET error=?,lease_until=0,next_due=? WHERE id=?").bind(error, Date.now() + retry, id).run();
 	}
 }
@@ -456,8 +472,18 @@ async function collectWater(key, started) {
 		};
 		const first = await fetchPage(1);
 		const totalPages = first.length ? Math.ceil(total / first.length) : 0;
-		const selected = totalPages ? await stationPages(WATER_STATIONS.map((s) => s.code), totalPages, fetchPage) : [];
+		const old = await read("water");
+		const hints = (old?.payload ? JSON.parse(old.payload).positions : null) ?? {};
+		const selected = totalPages ? await stationPages(WATER_STATIONS.map((s) => s.code), totalPages, fetchPage, hints) : [];
 		const pages = await Promise.all([...cache.values()]);
+		const positions = { ...hints };
+		for (const page of selected.toReversed()) {
+			const rows = await fetchPage(page);
+			for (const { code } of WATER_STATIONS) {
+				const index = rows.findIndex((r) => field(r, "WALE_OBSVTR_CD") === code);
+				if (index >= 0) positions[code] = (page - 1 + index / rows.length) / totalPages;
+			}
+		}
 		await finish("water", {
 			rows: compactWaterRows(pages.flat()),
 			messages: [],
@@ -466,10 +492,14 @@ async function collectWater(key, started) {
 			receivedCount: pages.reduce((n, r) => n + r.length, 0),
 			fields: Object.keys(first[0] ?? {}),
 			queryDay: kstDay(),
-			selectedPages: selected
+			selectedPages: selected,
+			positions
 		}, null);
-		const interval = Math.max(60, requests * 15) * 6e4;
-		await db$1().prepare("UPDATE feeds SET next_due=? WHERE id=?").bind(started + interval, "water").run();
+		// 남은 하루 호출량을 자정까지 고르게 나눠 가장 짧은 간격으로 갱신합니다(최소 30분).
+		const used = (await db$1().prepare("SELECT calls FROM api_usage WHERE id=?").bind(`water:${kstDay()}`).first())?.calls ?? 0;
+		const untilMidnight = 864e5 - (Date.now() + 9 * 36e5) % 864e5;
+		const interval = Math.max(30 * 6e4, untilMidnight / Math.max(1, Math.floor((100 - used) / requests)));
+		await db$1().prepare("UPDATE feeds SET next_due=? WHERE id=?").bind(Math.round(started + interval), "water").run();
 	} catch (e) {
 		await finish("water", void 0, feedError(e));
 	}
@@ -535,7 +565,7 @@ async function collectFeed(config) {
 			].includes(config.id) ? kstDay() : null,
 			fields: Object.keys(rows[0] ?? {})
 		}, null);
-		await db$1().prepare("UPDATE feeds SET next_due=? WHERE id=?").bind(started + Math.max(60, pages * 20) * 6e4, config.id).run();
+		await db$1().prepare("UPDATE feeds SET next_due=? WHERE id=?").bind(started + (pages === 1 ? 15 : pages * 20) * 6e4, config.id).run();
 	} catch (e) {
 		await finish(config.id, void 0, feedError(e));
 	}
@@ -582,7 +612,7 @@ async function loadSituation() {
 		sharedError: s?.error ?? null
 	};
 }
-var WARNING_INTERVAL = 30 * 6e4;
+var WARNING_INTERVAL = 15 * 6e4;
 //#endregion
 //#region src/weather/warnings.ts
 var GYEONGGI_CITIES = [
@@ -837,7 +867,8 @@ function baseFor(kind, now, back = 0) {
 		d.setUTCMinutes(30, 0, 0);
 		d.setUTCHours(d.getUTCHours() - back);
 	} else {
-		d.setUTCMinutes(d.getUTCMinutes() - 40);
+		// 정시 실황은 10분 이후 제공됩니다. 아직 없으면 한 시간 전 자료로 대신합니다.
+		d.setUTCMinutes(d.getUTCMinutes() - 12);
 		d.setUTCMinutes(0, 0, 0);
 		d.setUTCHours(d.getUTCHours() - back);
 	}
@@ -1282,7 +1313,8 @@ async function collectWeather(grid) {
 	const day = stamp(kst(now)), searchDate = `${day.slice(0, 4)}-${day.slice(4, 6)}-${day.slice(6, 8)}`;
 	const station = stationForRegion(grid);
 	const airKey = bindings.AIRKOREA_API_KEY ?? "";
-	const ttl = Math.max(60, Math.ceil((36e5 - Date.now() % 36e5) / 1e3));
+	// 매시 측정값은 정시 이후에 올라오므로 매시 20분에 새로 받습니다.
+	const ttl = Math.max(60, Math.ceil((36e5 - (Date.now() - 12e5) % 36e5) / 1e3));
 	async function airCall(path, params, cacheKey) {
 		if (!airKey) return {
 			items: [],
@@ -1494,6 +1526,7 @@ try {
 		}
 	} else if ((await DB.prepare("INSERT INTO collection_state(id,next_due,lease_until,last_started) VALUES('weather',0,?,?) ON CONFLICT(id) DO UPDATE SET lease_until=excluded.lease_until,last_started=excluded.last_started WHERE collection_state.lease_until<=? AND collection_state.next_due<=?").bind(now + 9e4, now, now, now).run()).meta.changes) {
 		let error = null;
+		const failedBefore = !!(await DB.prepare("SELECT last_error FROM collection_state WHERE id='weather'").first())?.last_error;
 		try {
 			const fresh = await collectWeather(grid);
 			if (weather?.observedAt && Date.parse(fresh.observedAt) < Date.parse(weather.observedAt)) {
@@ -1532,7 +1565,7 @@ try {
 		} catch {
 			error = "기상·대기질 수집 지연 · 마지막 정상자료 유지";
 		}
-		await DB.prepare("UPDATE collection_state SET lease_until=0,next_due=?,last_finished=?,last_error=? WHERE id='weather'").bind(Date.now() + (error ? 36e5 : 18e5), Date.now(), error).run();
+		await DB.prepare("UPDATE collection_state SET lease_until=0,next_due=?,last_finished=?,last_error=? WHERE id='weather'").bind(now + (error && failedBefore ? 36e5 : 9e5), Date.now(), error).run();
 	}
 	const warnings = await readWarnings();
 	if (weather && warnings) weather.warnings = warnings;
