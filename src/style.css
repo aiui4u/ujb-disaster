@@ -86,3 +86,7 @@ h1{font-size:25px;line-height:1.25}
 .header-tools .weather-station-link:hover{color:#b9f8ff;border-color:#54ddeb;background:#0b2b4b}
 .header-tools .weather-station-link:focus-visible{outline:2px solid #6ceaf4;outline-offset:3px}
 @media(max-width:760px){.header-tools .weather-station-link{font-size:12px;padding:6px 8px;min-height:32px}}
+/* Station weather links in the header. */
+.station-links{display:flex;gap:8px}.station-links a{display:flex;align-items:center;justify-content:center;gap:6px;min-height:39px;padding:8px 13px;border:1px solid #0789e6;border-radius:7px;background:linear-gradient(140deg,#031b3e,#001331);color:#e1edff;font-size:14px;font-weight:600;white-space:nowrap}.station-links a svg{color:var(--blue);flex-shrink:0}.station-links a:hover{border-color:#63d9ff;color:#6ceaf4}
+@media(max-width:1150px){.station-links{gap:6px}.station-links a{padding:8px 9px;font-size:13px}}
+@media(max-width:900px){.board-header{flex-wrap:wrap;gap:8px}.brand{flex:1}.header-tools{display:contents}.station-links{order:1;width:100%}.station-links a{flex:1;min-height:42px}}
